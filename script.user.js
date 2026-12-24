@@ -304,6 +304,7 @@
             return el;
         };
         const layoutSection = section('Page layout');
+        const directorySection = section('Save directory');
         const manualSection = section('Manual saving');
         const autoSection = section('Automatic saving');
 
@@ -352,7 +353,38 @@
         }
         refreshMode();
         let downloadDirectory = null;
-        let running = false, busy = false;
+        let running = false, busy = false, choosingDirectory = false;
+        const directoryRow = document.createElement('div');
+        directoryRow.style.cssText = 'display:flex;align-items:center;gap:8px;background:#292929;padding:6px;border-radius:5px;min-width:0;';
+        const folderIcon = document.createElement('span');
+        folderIcon.textContent = '📁';
+        const directoryName = document.createElement('span');
+        directoryName.style.cssText = 'flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#eee;font-size:12px;';
+        const directoryButton = createButton('📂', '#444', async () => {
+            if (busy || running || choosingDirectory) return;
+            choosingDirectory = true;
+            refreshDirectory();
+            try {
+                await pickDirectory();
+            } catch (e) {
+                if (e.name !== 'AbortError') console.error('[Yanmaga Copier] Directory selection failed', e);
+            } finally {
+                choosingDirectory = false;
+                refreshDirectory();
+            }
+        });
+        directoryButton.title = 'Change save directory';
+        directoryButton.setAttribute('aria-label', 'Change save directory');
+        directoryButton.style.padding = '5px 7px';
+        const refreshDirectory = () => {
+            directoryName.textContent = downloadDirectory?.name || 'No directory selected';
+            directoryName.title = directoryName.textContent;
+            directoryButton.disabled = busy || running || choosingDirectory;
+            directoryButton.style.opacity = directoryButton.disabled ? '0.5' : '1';
+        };
+        directoryRow.append(folderIcon, directoryName, directoryButton);
+        directorySection.appendChild(directoryRow);
+        refreshDirectory();
         const sleep = ms => new Promise(r => setTimeout(r, ms));
         const db = new Promise((resolve, reject) => {
             const req = indexedDB.open('manga-copier-local', 1);
@@ -373,15 +405,19 @@
             });
         };
         let restored = false;
-        const restoreDirectory = store().then(h => { if (!downloadDirectory) downloadDirectory = h || null; }).catch(console.warn).finally(() => restored = true);
+        const restoreDirectory = store().then(h => { if (!downloadDirectory) downloadDirectory = h || null; }).catch(console.warn).finally(() => { restored = true; refreshDirectory(); });
+        const pickDirectory = async () => {
+            downloadDirectory = await window.showDirectoryPicker({id:'manga-downloads',mode:'readwrite',startIn:'downloads'});
+            refreshDirectory();
+            await store(downloadDirectory);
+            return downloadDirectory;
+        };
         const chooseDirectory = async () => {
             if (downloadDirectory) {
                 if (await downloadDirectory.queryPermission({mode:'readwrite'}) === 'granted') return downloadDirectory;
                 if (await downloadDirectory.requestPermission({mode:'readwrite'}) === 'granted') return downloadDirectory;
             }
-            downloadDirectory = await window.showDirectoryPicker({id:'manga-downloads',mode:'readwrite',startIn:'downloads'});
-            await store(downloadDirectory);
-            return downloadDirectory;
+            return pickDirectory();
         };
         const visible = () => [...document.querySelectorAll('[data-ptimg][id^="content-p"]')].map(el => ({el, r:el.getBoundingClientRect(), n:Number(el.id.match(/^content-p(\d+)$/)?.[1])})).filter(({r,n}) => Number.isInteger(n) && r.width>0 && r.height>0 && Math.min(r.right,innerWidth)-Math.max(r.left,0)>r.width*.85 && Math.min(r.bottom,innerHeight)-Math.max(r.top,0)>r.height*.85).sort((a,b)=>a.n-b.n);
         const signature = p => p.map(x=>x.n).join(',');
@@ -432,14 +468,14 @@
             } else for(const item of rendered) await write(dir,name(item.n)+'.png',item.c);
         };
         const saveButton=createButton('Save current page(s)  ⇧ ↓','#333333',async btn=>{
-            if(busy || running) return;
-            busy=true; btn.disabled=true; btn.innerText=t.processing;
+            if(busy || running || choosingDirectory) return;
+            busy=true; refreshDirectory(); btn.disabled=true; btn.innerText=t.processing;
             try {
                 const root=await chooseDirectory();
                 await saveCurrent(root,await waitPages(),saveMode);
                 btn.innerText='✅ Saved';
             } catch(e){console.error(e);btn.innerText='❌ Save failed';}
-            finally {busy=false;btn.disabled=false;setTimeout(()=>{if(!busy&&!running)btn.innerText='Save current page(s)  ⇧ ↓';},1500);}
+            finally {busy=false;refreshDirectory();btn.disabled=false;setTimeout(()=>{if(!busy&&!running)btn.innerText='Save current page(s)  ⇧ ↓';},1500);}
         });
         const resumeKey = 'yanmaga-copier-resume-v001';
         const chapterNumber = () => Number(document.title.normalize('NFKC').match(/第\s*(\d+)\s*話/)?.[1]);
@@ -497,8 +533,8 @@
             });
         };
         const runAuto = async (btn, resume = null) => {
-            if (busy) return;
-            busy = true; running = true; saveButton.disabled = true; nextToggle.disabled = true;
+            if (busy || choosingDirectory) return;
+            busy = true; running = true; refreshDirectory(); saveButton.disabled = true; nextToggle.disabled = true;
             btn.innerText = 'Stop Auto Save';
             btn.style.background = '#C62828';
             const mode = resume?.mode || saveMode;
@@ -539,7 +575,7 @@
                 console.info('[AutoSave] Cycle ended', {running, nextChapter, visible: signature(visible())});
                 btn.innerText=running?'Finished / no next page':'Stopped';
             } catch(e){console.error('[MangaCopier]',e);btn.innerText='❌ Auto failed';}
-            finally {clearResume();running=false;busy=false;saveButton.disabled=false;nextToggle.disabled=false;saveButton.innerText='Save current page(s)  ⇧ ↓';setTimeout(()=>{if(!running){btn.innerText='Start Auto Save';btn.style.background='#388E3C';}},2500);}
+            finally {clearResume();running=false;busy=false;refreshDirectory();saveButton.disabled=false;nextToggle.disabled=false;saveButton.innerText='Save current page(s)  ⇧ ↓';setTimeout(()=>{if(!running){btn.innerText='Start Auto Save';btn.style.background='#388E3C';}},2500);}
         };
         const autoButton=createButton('Start Auto Save','#388E3C',async btn=>{
             if(running){running=false;clearResume();btn.innerText='Stopping...';return;}
