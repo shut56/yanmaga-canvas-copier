@@ -420,7 +420,7 @@
             const link = document.querySelector('#js-btn-valid-next-episode');
             if (!link || !link.getClientRects().length) return false;
             const r = link.getBoundingClientRect();
-            if (r.width <= 0 || r.height <= 0 || r.right <= 0 || r.left >= innerWidth || r.bottom <= 0 || r.top >= innerHeight) return false;
+            if (r.width <= 0 || r.height <= 0) return false;
             for (let el = link; el; el = el.parentElement) {
                 const style = getComputedStyle(el);
                 if (style.display === 'none' || style.visibility !== 'visible' || Number(style.opacity) === 0) return false;
@@ -457,7 +457,7 @@
                         const current = chapterNumber();
                         const remaining = signature(visible());
                         console.info('[AutoSave] Chapter finished', {current, remaining, previous: signature(previous), nextChapter, freeLink: !!link});
-                        if (link && Number.isInteger(current) && remaining === '' && endScreenVisible()) {
+                        if (link && Number.isInteger(current) && remaining === '') {
                             console.info('[AutoSave] Next chapter is free; saving session state');
                             sessionStorage.setItem(resumeKey, JSON.stringify({chapter:current,mode,url:location.href,time:Date.now()}));
                             btn.innerText = 'Next chapter...';
