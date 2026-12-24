@@ -1,0 +1,147 @@
+name: Publish release
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: publish-release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Validate branch
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          if [ "$GITHUB_REF" != "refs/heads/$DEFAULT_BRANCH" ]; then
+            echo "::error::Releases must be published from the default branch"
+            exit 1
+          fi
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Validate JavaScript
+        run: node --check script.user.js
+
+      - name: Validate version
+        id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 <<'PY'
+          import os
+          import re
+          import json
+          import subprocess
+          from pathlib import Path
+
+          def fail(message):
+              print(f"::error::{message}")
+              raise SystemExit(1)
+
+          pattern = r"(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)"
+
+          source = Path("script.user.js").read_text(
+              encoding="utf-8-sig"
+          )
+
+          header = re.search(
+              r"// ==UserScript==\s*(.*?)// ==/UserScript==",
+              source,
+              re.S
+          )
+
+          if not header:
+              fail("Userscript header not found")
+
+          versions = re.findall(
+              r"^//[ \t]+@version[ \t]+(\S+)[ \t]*$",
+              header.group(1),
+              re.M
+          )
+
+          if len(versions) != 1:
+              fail("Exactly one @version is required")
+
+          version = versions[0]
+
+          if not re.fullmatch(pattern, version):
+              fail(f"Invalid version: {version}")
+
+          current = tuple(map(int, version.split(".")))
+
+          pages = json.loads(subprocess.check_output([
+              "gh", "api", "--paginate", "--slurp",
+              "repos/" + os.environ["GITHUB_REPOSITORY"]
+              + "/releases?per_page=100"
+          ], text=True))
+
+          previous_versions = []
+
+          for page in pages:
+              for release in page:
+                  if release["draft"] or release["prerelease"]:
+                      continue
+
+                  tag = release["tag_name"]
+                  previous = tag.removeprefix("v")
+
+                  if not re.fullmatch(pattern, previous):
+                      fail(f"Unsupported release tag: {tag}")
+
+                  previous_versions.append(
+                      tuple(map(int, previous.split(".")))
+                  )
+
+          if previous_versions:
+              latest = max(previous_versions)
+              latest_text = ".".join(map(str, latest))
+
+              print(f"Previous version: {latest_text}")
+              print(f"Current version: {version}")
+
+              if current <= latest:
+                  fail(
+                      f"Version {version} must be newer "
+                      f"than {latest_text}"
+                  )
+          else:
+              print("First stable release")
+
+          tag = f"v{version}"
+
+          tags = subprocess.check_output(
+              ["git", "tag", "--list"],
+              text=True
+          ).splitlines()
+
+          if tag in tags or version in tags:
+              fail(f"Tag already exists: {tag}")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              out.write(f"version={version}\n")
+              out.write(f"tag={tag}\n")
+
+          print(f"Version {version} validated successfully")
+          PY
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          gh release create "$TAG" \
+            script.user.js \
+            --target "$GITHUB_SHA" \
+            --title "$TAG" \
+            --generate-notes \
+            --latest
