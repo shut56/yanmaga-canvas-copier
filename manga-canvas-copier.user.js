@@ -3,7 +3,7 @@
 // @name:zh-TW   通用漫畫 Canvas 擷取 (自動拼合與左右頁)
 // @name:ja      汎用マンガ Canvas コピー (自動分割・見開き結合)
 // @namespace    http://tampermonkey.net/
-// @version      9.3
+// @version      9.5.3
 // @description  Easily copy split/spread manga pages to your clipboard. Supports Alphapolis puzzle assembly, automatic padding removal, and multiple manga reading sites.
 // @description:zh-TW 輕鬆複製拼合跨頁或單頁漫畫到剪貼簿。支援 Alphapolis 拼圖重組、自動去除黑邊，以及多個主流漫畫網站。
 // @description:ja 見開きや単一ページのマンガをクリップボードに簡単にコピーします。アルファポリスのパズル再構築、黒枠の自動削除、および複数の主要マンガサイトをサポート。
@@ -925,55 +925,208 @@
         }
         refreshMode();
         let downloadDirectory = null;
-        const saveButton = createButton('💾 Save', '#388E3C', async btn => {
-            if (btn.disabled) return;
-            btn.disabled = true;
-            btn.innerText = t.processing;
-            try {
-                if (!downloadDirectory) {
-                    downloadDirectory = await window.showDirectoryPicker({
-                        id: 'manga-downloads', mode: 'readwrite', startIn: 'downloads'
-                    });
+        let running = false, busy = false;
+        const yanmaga = location.hostname === 'yanmaga.jp';
+        const sleep = ms => new Promise(r => setTimeout(r, ms));
+        const db = new Promise((resolve, reject) => {
+            const req = indexedDB.open('manga-copier-local', 1);
+            req.onupgradeneeded = () => req.result.createObjectStore('settings');
+            req.onsuccess = () => resolve(req.result);
+            req.onerror = () => reject(req.error);
+        });
+        db.catch(console.warn);
+        const store = async (value) => {
+            const d = await db;
+            return new Promise((resolve, reject) => {
+                const tx = d.transaction('settings', value === undefined ? 'readonly' : 'readwrite');
+                const os = tx.objectStore('settings');
+                const req = value === undefined ? os.get('directory') : os.put(value, 'directory');
+                tx.oncomplete = () => resolve(req.result);
+                tx.onerror = () => reject(tx.error);
+                tx.onabort = () => reject(tx.error);
+            });
+        };
+        let restored = false;
+        const restoreDirectory = store().then(h => { if (!downloadDirectory) downloadDirectory = h || null; }).catch(console.warn).finally(() => restored = true);
+        const chooseDirectory = async () => {
+            if (downloadDirectory) {
+                if (await downloadDirectory.queryPermission({mode:'readwrite'}) === 'granted') return downloadDirectory;
+                if (await downloadDirectory.requestPermission({mode:'readwrite'}) === 'granted') return downloadDirectory;
+            }
+            downloadDirectory = await window.showDirectoryPicker({id:'manga-downloads',mode:'readwrite',startIn:'downloads'});
+            await store(downloadDirectory);
+            return downloadDirectory;
+        };
+        const visible = () => [...document.querySelectorAll('[data-ptimg][id^="content-p"]')].map(el => ({el, r:el.getBoundingClientRect(), n:Number(el.id.match(/^content-p(\d+)$/)?.[1])})).filter(({r,n}) => Number.isInteger(n) && r.width>0 && r.height>0 && Math.min(r.right,innerWidth)-Math.max(r.left,0)>r.width*.85 && Math.min(r.bottom,innerHeight)-Math.max(r.top,0)>r.height*.85).sort((a,b)=>a.n-b.n);
+        const signature = p => p.map(x=>x.n).join(',');
+        const ready = p => !!p && p.length>0 && p.every(({el}) => {const imgs=[...el.querySelectorAll('img')]; return imgs.length>0 && imgs.every(i=>i.complete && i.naturalWidth>0 && i.naturalHeight>0);});
+        const waitPages = async (previous=null, timeout=15000, endScreen=null) => {
+            let last='', stable=0, endSince=null;
+            const end=Date.now()+timeout;
+            while(Date.now()<end) {
+                const p=visible(), key=signature(p);
+                if (key && key!==previous && ready(p)) {
+                    stable=key===last?stable+1:1;
+                    if(stable>=4) return p;
+                } else stable=0;
+                if (endScreen && !key && endScreen()) {
+                    if (endSince === null) endSince = Date.now();
+                    if (Date.now() - endSince >= 1000) {
+                        console.info('[AutoSave] End screen stable for 1 second');
+                        return null;
+                    }
+                } else endSince = null;
+                last=key;
+                await sleep(250);
+            }
+            return null;
+        };
+        const write = async (dir,name,canvas) => {
+            try { const old=await dir.getFileHandle(name); if ((await old.getFile()).size>0) return; } catch(e) {if(e.name!=='NotFoundError') throw e;}
+            const blob=await canvasToBlobClean(canvas);
+            const file=await dir.getFileHandle(name,{create:true});
+            const w=await file.createWritable();
+            try {await w.write(blob); await w.close();} catch(e){await w.abort().catch(()=>{});throw e;}
+        };
+        const saveCurrent = async (root, p, mode) => {
+            if (yanmaga) {
+                const chapter=document.title.normalize('NFKC').match(/第\s*(\d+)\s*話/)?.[1];
+                if(!chapter || !ready(p)) throw new Error('Chapter or loaded pages not detected');
+                const dir=await root.getDirectoryHandle('Chapter '+chapter.padStart(3,'0'),{create:true});
+                const rendered=[];
+                for(const item of p) {
+                    const c=await renderBinbPage(item.el);
+                    if(!c) throw new Error('Page unavailable: '+item.n);
+                    rendered.push({...item,c:trimCanvasPadding(c)});
                 }
-                const pages = await resolvePages();
-                if (!pages || !pages.spread) throw new Error(t.noPage);
-                const mode = saveMode;
-                const canvases = mode === 'split' && pages.left && pages.right && pages.left !== pages.right
-                    ? [pages.right, pages.left] : [pages.spread];
-                const now = new Date();
-                const stamp = new Date(now.getTime() - now.getTimezoneOffset() * 60000)
-                    .toISOString().replace(/[:.]/g, '-').replace('T', '_').slice(0, -1);
-                const base = `manga_${stamp}_${crypto.randomUUID().slice(0, 8)}`;
-                for (let i = 0; i < canvases.length; i++) {
-                    const blob = await canvasToBlobClean(canvases[i]);
-                    const suffix = canvases.length > 1 ? `_${String(i + 1).padStart(2, '0')}` : '';
-                    const file = await downloadDirectory.getFileHandle(`${base}${suffix}.png`, { create: true });
-                    const writable = await file.createWritable();
-                    try {
-                        await writable.write(blob);
-                        await writable.close();
-                    } catch (err) {
-                        await writable.abort().catch(() => {});
-                        throw err;
+                if(signature(visible())!==signature(p)) throw new Error('Page changed during capture');
+                const name=n=>String(n).padStart(3,'0');
+                if(mode==='spread' && rendered.length===2) {
+                    const [left,right]=[...rendered].sort((a,b)=>a.r.left-b.r.left);
+                    await write(dir,name(p[0].n)+'-'+name(p[1].n)+'.png',mergeCanvases(left.c,right.c));
+                } else for(const item of rendered) await write(dir,name(item.n)+'.png',item.c);
+            } else {
+                const pages=await resolvePages();
+                if(!pages?.spread) throw new Error(t.noPage);
+                const canvases=mode==='split' && pages.left!==pages.right?[pages.right,pages.left]:[pages.spread];
+                const base='manga_'+Date.now()+'_'+crypto.randomUUID().slice(0,8);
+                for(let i=0;i<canvases.length;i++) await write(root,base+'_'+(i+1)+'.png',canvases[i]);
+            }
+        };
+        const saveButton=createButton('💾 Save','#388E3C',async btn=>{
+            if(busy || running) return;
+            busy=true; btn.disabled=true; btn.innerText=t.processing;
+            try {
+                const root=await chooseDirectory();
+                await saveCurrent(root,yanmaga?await waitPages():null,saveMode);
+                btn.innerText='✅ Saved';
+            } catch(e){console.error(e);btn.innerText='❌ Save failed';}
+            finally {busy=false;btn.disabled=false;setTimeout(()=>{if(!busy&&!running)btn.innerText='💾 Save';},1500);}
+        });
+        const resumeKey = 'manga-copier-resume-v95';
+        const chapterNumber = () => Number(document.title.normalize('NFKC').match(/第\s*(\d+)\s*話/)?.[1]);
+        const clearResume = () => sessionStorage.removeItem(resumeKey);
+        let nextChapter = false;
+        const nextToggle = createButton('Next Chapter: OFF', '#444', btn => {
+            if (busy) return;
+            nextChapter = !nextChapter;
+            btn.innerText = 'Next Chapter: ' + (nextChapter ? 'ON' : 'OFF');
+            btn.style.background = nextChapter ? '#1976D2' : '#444';
+        });
+        const nextLink = () => {
+            const link = document.querySelector('#js-btn-valid-next-episode');
+            if (!link) return null;
+            const raw = link.querySelector('input[name="current_user_rental_info"]')?.value;
+            let info;
+            try { info = JSON.parse(raw); } catch (_) { return null; }
+            if (info?.kind !== 'free' || info.point_do_rental !== 0) {
+                console.warn('[MangaCopier] Next chapter is not confirmed free');
+                return null;
+            }
+            return link;
+        };
+        const endScreenVisible = () => {
+            if (!running || !nextChapter) return false;
+            const link = document.querySelector('#js-btn-valid-next-episode');
+            if (!link || !link.getClientRects().length) return false;
+            const r = link.getBoundingClientRect();
+            if (r.width <= 0 || r.height <= 0 || r.right <= 0 || r.left >= innerWidth || r.bottom <= 0 || r.top >= innerHeight) return false;
+            for (let el = link; el; el = el.parentElement) {
+                const style = getComputedStyle(el);
+                if (style.display === 'none' || style.visibility !== 'visible' || Number(style.opacity) === 0) return false;
+            }
+            return ![...document.querySelectorAll('[data-ptimg]')].some(el => {
+                const r = el.getBoundingClientRect();
+                return r.width > 0 && r.height > 0 && r.right > 0 && r.left < innerWidth && r.bottom > 0 && r.top < innerHeight;
+            });
+        };
+        const runAuto = async (btn, resume = null) => {
+            if (busy) return;
+            busy = true; running = true; saveButton.disabled = true; nextToggle.disabled = true;
+            btn.innerText = 'Stop';
+            const mode = resume?.mode || saveMode;
+            try {
+                let root;
+                if (resume) {
+                    await restoreDirectory;
+                    if (!downloadDirectory || await downloadDirectory.queryPermission({mode:'readwrite'}) !== 'granted') throw new Error('Directory permission required; press Auto Save to continue');
+                    root = downloadDirectory;
+                } else root = await chooseDirectory();
+                let p = await waitPages();
+                if (!p) throw new Error('No loaded pages');
+                while (running && p) {
+                    await saveCurrent(root,p,mode);
+                    saveButton.innerText='✅ Saved';
+                    await sleep(1000);
+                    if (!running) break;
+                    document.body.dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowLeft',code:'ArrowLeft',keyCode:37,which:37,bubbles:true,cancelable:true}));
+                    const previous = p;
+                    p = await waitPages(signature(p),8000,endScreenVisible);
+                    if (!p && running && nextChapter) {
+                        const link = nextLink();
+                        const current = chapterNumber();
+                        const remaining = signature(visible());
+                        console.info('[AutoSave] Chapter finished', {current, remaining, previous: signature(previous), nextChapter, freeLink: !!link});
+                        if (link && Number.isInteger(current) && remaining === '') {
+                            console.info('[AutoSave] Next chapter is free; saving session state');
+                            sessionStorage.setItem(resumeKey, JSON.stringify({chapter:current,mode,url:location.href,time:Date.now()}));
+                            btn.innerText = 'Next chapter...';
+                            console.info('[AutoSave] Clicking next chapter');
+                            link.click();
+                            await sleep(12000);
+                            clearResume();
+                            throw new Error('Next chapter navigation did not reload the document');
+                        }
                     }
                 }
-                btn.innerText = '✅ Saved';
-            } catch (err) {
-                if (err.name === 'AbortError') {
-                    btn.innerText = '💾 Save';
-                } else {
-                    if (err.name === 'NotAllowedError' || err.name === 'NotFoundError') downloadDirectory = null;
-                    console.error('[MangaCopier] Save failed:', err);
-                    btn.innerText = '❌ Save failed';
-                }
-            } finally {
-                btn.disabled = false;
-                setTimeout(() => { if (!btn.disabled) btn.innerText = '💾 Save'; }, 1500);
-            }
+                console.info('[AutoSave] Cycle ended', {running, nextChapter, visible: signature(visible())});
+                btn.innerText=running?'Finished / no next page':'Stopped';
+            } catch(e){console.error('[MangaCopier]',e);btn.innerText='❌ Auto failed';}
+            finally {clearResume();running=false;busy=false;saveButton.disabled=false;nextToggle.disabled=false;saveButton.innerText='💾 Save';setTimeout(()=>{if(!running)btn.innerText='Auto Save';},2500);}
+        };
+        const autoButton=createButton('Auto Save','#795548',async btn=>{
+            if(running){running=false;clearResume();btn.innerText='Stopping...';return;}
+            await runAuto(btn);
         });
         panel.appendChild(saveButton);
         panel.appendChild(modeRow);
+        if(yanmaga){panel.appendChild(autoButton);panel.appendChild(nextToggle);}
         document.body.appendChild(panel);
+        if (yanmaga) {
+            try {
+                const pending = JSON.parse(sessionStorage.getItem(resumeKey) || 'null');
+                if (pending) {
+                    clearResume();
+                    if (Date.now()-pending.time < 120000 && pending.url !== location.href && chapterNumber() === pending.chapter+1) {
+                        nextChapter = true;
+                        nextToggle.innerText = 'Next Chapter: ON';
+                        nextToggle.style.background = '#1976D2';
+                        console.info('[AutoSave] Resuming after navigation', chapterNumber());
+                        runAuto(autoButton,pending);
+                    }
+                }
+            } catch(e) { console.error('[MangaCopier] Resume failed',e); }
+        }
         window.addEventListener('keydown', (event) => {
             if (event.shiftKey && event.key === 'ArrowDown' && !event.repeat && isReaderContext()) {
                 event.preventDefault();
