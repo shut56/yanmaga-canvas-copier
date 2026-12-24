@@ -8,6 +8,8 @@
 // @run-at       document-idle
 // @grant        none
 // @license      CC0-1.0
+// @updateURL    https://github.com/shut56/manga-canvas-copier/releases/latest/download/script.user.js
+// @downloadURL  https://github.com/shut56/manga-canvas-copier/releases/latest/download/script.user.js
 // ==/UserScript==
 
 (function() {
