@@ -354,13 +354,11 @@
         refreshMode();
         let downloadDirectory = null;
         let running = false, busy = false, choosingDirectory = false;
-        const directoryRow = document.createElement('div');
-        directoryRow.style.cssText = 'display:flex;align-items:center;gap:8px;background:#292929;padding:6px;border-radius:5px;min-width:0;';
         const folderIcon = document.createElement('span');
         folderIcon.textContent = '📁';
         const directoryName = document.createElement('span');
         directoryName.style.cssText = 'flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#eee;font-size:12px;';
-        const directoryButton = createButton('📂', '#444', async () => {
+        const directoryButton = createButton('', '#292929', async () => {
             if (busy || running || choosingDirectory) return;
             choosingDirectory = true;
             refreshDirectory();
@@ -375,15 +373,18 @@
         });
         directoryButton.title = 'Change save directory';
         directoryButton.setAttribute('aria-label', 'Change save directory');
-        directoryButton.style.padding = '5px 7px';
+        directoryButton.style.cssText += 'display:flex;align-items:center;gap:8px;width:100%;min-width:0;box-sizing:border-box;padding:8px;text-align:left;border-radius:5px;font-weight:400;';
+        directoryButton.onmouseover = () => { if (!directoryButton.disabled) directoryButton.style.background = '#444'; };
+        directoryButton.onmouseout = () => { directoryButton.style.background = '#292929'; };
         const refreshDirectory = () => {
             directoryName.textContent = downloadDirectory?.name || 'No directory selected';
-            directoryName.title = directoryName.textContent;
+            directoryButton.title = directoryName.textContent;
+            directoryButton.setAttribute('aria-label', 'Change save directory: ' + directoryName.textContent);
             directoryButton.disabled = busy || running || choosingDirectory;
             directoryButton.style.opacity = directoryButton.disabled ? '0.5' : '1';
         };
-        directoryRow.append(folderIcon, directoryName, directoryButton);
-        directorySection.appendChild(directoryRow);
+        directoryButton.append(folderIcon, directoryName);
+        directorySection.appendChild(directoryButton);
         refreshDirectory();
         const sleep = ms => new Promise(r => setTimeout(r, ms));
         const db = new Promise((resolve, reject) => {
@@ -532,9 +533,16 @@
                 return r.width > 0 && r.height > 0 && r.right > 0 && r.left < innerWidth && r.bottom > 0 && r.top < innerHeight;
             });
         };
+        const lockAutoModes = locked => {
+            for (const button of [...Object.values(tabButtons), ...Object.values(modeButtons)]) {
+                button.disabled = locked;
+                button.style.cursor = locked ? 'not-allowed' : 'pointer';
+                button.style.filter = locked ? 'brightness(0.65)' : '';
+            }
+        };
         const runAuto = async (btn, resume = null) => {
             if (busy || choosingDirectory) return;
-            busy = true; running = true; refreshDirectory(); saveButton.disabled = true; nextToggle.disabled = true;
+            busy = true; running = true; lockAutoModes(true); refreshDirectory(); saveButton.disabled = true; nextToggle.disabled = true;
             btn.innerText = 'Stop Auto Save';
             btn.style.background = '#C62828';
             const mode = resume?.mode || saveMode;
@@ -575,7 +583,7 @@
                 console.info('[AutoSave] Cycle ended', {running, nextChapter, visible: signature(visible())});
                 btn.innerText=running?'Finished / no next page':'Stopped';
             } catch(e){console.error('[MangaCopier]',e);btn.innerText='❌ Auto failed';}
-            finally {clearResume();running=false;busy=false;refreshDirectory();saveButton.disabled=false;nextToggle.disabled=false;saveButton.innerText='Save current page(s)  ⇧ ↓';setTimeout(()=>{if(!running){btn.innerText='Start Auto Save';btn.style.background='#388E3C';}},2500);}
+            finally {clearResume();running=false;busy=false;lockAutoModes(false);refreshDirectory();saveButton.disabled=false;nextToggle.disabled=false;saveButton.innerText='Save current page(s)  ⇧ ↓';setTimeout(()=>{if(!running){btn.innerText='Start Auto Save';btn.style.background='#388E3C';}},2500);}
         };
         const autoButton=createButton('Start Auto Save','#388E3C',async btn=>{
             if(running){running=false;clearResume();btn.innerText='Stopping...';return;}
